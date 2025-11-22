@@ -3,9 +3,14 @@ package cmd
 import (
 	"fmt"
 	"log"
-	"strconv"
 	"sync"
 	"time"
+
+	"crypto/rand"
+
+	"bufio"
+	"os"
+	"strings"
 
 	"github.com/WuKongIM/WuKongIM/pkg/client"
 	"github.com/WuKongIM/WuKongIMCli/bench"
@@ -30,6 +35,7 @@ type benchCMD struct {
 	pubSleep     time.Duration
 	api          *API
 	senderPrefix string // 发送者前缀
+	uidFilePath  string // uid 文件路径
 }
 
 func newBenchCMD(ctx *WuKongIMContext) *benchCMD {
@@ -60,11 +66,42 @@ func (b *benchCMD) initVar(cmd *cobra.Command) {
 	cmd.Flags().DurationVar(&b.pubSleep, "pubsleep", 0, "Sleep for the specified interval after publishing each message（每条消息发送间隔）")
 	cmd.Flags().StringArrayVar(&b.channels, "channels", []string{}, "channel list（接受消息的频道集合）")
 	cmd.Flags().Uint8Var(&b.channelType, "channelType", 6, "channel type（频道类型）")
-	cmd.Flags().IntVar(&b.channelNum, "channelNum", 1, "channel number（频道数量）")
+	cmd.Flags().IntVar(&b.channelNum, "channelNum", 0, "channel number（频道数量）")
+	cmd.Flags().StringVar(&b.uidFilePath, "uid", "uid.txt", "Uid files（uid 文件）")
+}
 
+func readUIDsFromFile(filename string) ([]string, error) {
+	file, err := os.Open(filename)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	var uids []string
+	scanner := bufio.NewScanner(file)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line != "" {
+			uids = append(uids, line)
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+
+	return uids, nil
 }
 
 func (b *benchCMD) run(cmd *cobra.Command, args []string) error {
+	// generate uids condidators from file
+	uids, err := readUIDsFromFile(b.uidFilePath)
+	if err != nil {
+		log.Fatalf("Failed to read uid file: %v", err)
+		return err
+	}
+
 	b.api.SetBaseURL(b.ctx.opts.ServerAddr)
 
 	if b.channelType == 0 {
@@ -72,10 +109,13 @@ func (b *benchCMD) run(cmd *cobra.Command, args []string) error {
 	}
 
 	// ========== 初始化频道 ==========
-	if len(b.channels) > 0 {
-		for _, channel := range b.channels {
-			b.channelList = append(b.channelList, client.NewChannel(channel, b.channelType))
-		}
+	// if len(b.channels) > 0 {
+	// 	for _, channel := range b.channels {
+	// 		b.channelList = append(b.channelList, client.NewChannel(channel, b.channelType))
+	// 	}
+	// }
+	for _, uid := range uids {
+		b.channelList = append(b.channelList, client.NewChannel(uid, b.channelType))
 	}
 	if b.channelNum > 0 {
 		for i := 0; i < b.channelNum; i++ {
@@ -84,20 +124,22 @@ func (b *benchCMD) run(cmd *cobra.Command, args []string) error {
 	}
 
 	// ========== 生成用户uid ==========
-	userPrefix := strconv.FormatInt(time.Now().UnixMilli(), 16) // 客户端前缀
-	if b.senderPrefix != "" {
-		userPrefix = b.senderPrefix
-	}
+	// userPrefix := strconv.FormatInt(time.Now().UnixMilli(), 16) // 客户端前缀
+	// if b.senderPrefix != "" {
+	// 	userPrefix = b.senderPrefix
+	// }
 	publishers := []string{}  // 发布者
 	subscribers := []string{} // 订阅者
 	for i := 0; i < b.pub; i++ {
-		uid := fmt.Sprintf("%s-%d", userPrefix, i)
-		publishers = append(publishers, uid)
+		//uid := fmt.Sprintf("%s-%d", userPrefix, i)
+		//publishers = append(publishers, uid)
+		publishers = append(publishers, uids[i%len(uids)])
 	}
 
 	for i := 0; i < b.sub; i++ {
-		uid := fmt.Sprintf("%s-%d", userPrefix, i)
-		subscribers = append(subscribers, uid)
+		//uid := fmt.Sprintf("%s-%d", userPrefix, i)
+		//subscribers = append(subscribers, uid)
+		subscribers = append(subscribers, uids[i%len(uids)])
 	}
 
 	// ========== 获取用户的长连接地址 ==========
@@ -232,6 +274,24 @@ func (b *benchCMD) runReceiver(bm *bench.Benchmark, cli *client.Client, startwg 
 	donewg.Done()
 }
 
+func generateOptimizedString(length int) []byte {
+	const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	bytes := make([]byte, length)
+
+	// 一次性读取所有随机字节
+	randomBytes := make([]byte, length)
+	_, err := rand.Read(randomBytes)
+	if err != nil {
+		panic(err)
+	}
+
+	// 映射到可打印字符
+	for i := range bytes {
+		bytes[i] = letters[randomBytes[i]%byte(len(letters))]
+	}
+	return bytes
+}
+
 func (b *benchCMD) runSender(bm *bench.Benchmark, cli *client.Client, startwg *sync.WaitGroup, donewg *sync.WaitGroup, trigger chan struct{}, numMsg int) {
 
 	startwg.Done()
@@ -245,7 +305,7 @@ func (b *benchCMD) runSender(bm *bench.Benchmark, cli *client.Client, startwg *s
 	}
 	var msg []byte
 	if b.msgSize > 0 {
-		msg = make([]byte, b.msgSize)
+		msg = generateOptimizedString(b.msgSize)
 	}
 	<-trigger
 
@@ -279,9 +339,8 @@ func (b *benchCMD) publisher(cli *client.Client, progress *uiprogress.Bar, msg [
 		finishWg.Done()
 	})
 	for i := 0; i < numMsg; i++ {
-
 		finishWg.Add(1)
-		err = cli.SendMessage(b.channelList[i%len(b.channelList)], []byte(fmt.Sprintf(`{"content":"%08d", "type":1}`, i+1)), client.SendOptionWithNoEncrypt(false))
+		err = cli.SendMessage(b.channelList[i%len(b.channelList)], []byte(fmt.Sprintf(`{"content":"%s", "type":1}`, string(msg))), client.SendOptionWithNoEncrypt(false))
 		if err != nil {
 			log.Fatalf("SendMessage error: %v", err)
 		}
